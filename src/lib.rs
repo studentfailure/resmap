@@ -15,7 +15,8 @@ pub trait Fetch
 {
   type Key;
   type Value;
-  fn fetch(&self, k: &Self::Key) -> impl std::future::Future<Output = Option<Self::Value>>;
+  type Error;
+  fn fetch(&self, k: &Self::Key) -> impl std::future::Future<Output = Result<Option<Self::Value>, Self::Error>> + Send;
 }
 
 struct Sharded<const SIZE: usize>(Arc<[Mutex<()>; SIZE]>, RandomState);
@@ -207,25 +208,26 @@ impl<F, Hasher> ResMap<F, Hasher>
     F::Key: Eq + hash::Hash + Clone,
     Hasher: hash::BuildHasher
 {
-  pub async fn get(&self, key: &F::Key) -> Option<Arc<F::Value>>
+  pub async fn get(&self, key: &F::Key) -> Result<Option<Arc<F::Value>>, F::Error>
     where
       F::Key: 'static,
       F::Value: 'static
   {
     match self._get_if_exists(key).await
     {
-      Some(resource) => Some(resource),
+      Some(resource) => Ok(Some(resource)),
       None => 
       {
         self.sharded_fetch_locks.lock(key, async {
           match self._get_if_exists(key).await
           {
-            Some(resource) => Some(resource),
+            Some(resource) => Ok(Some(resource)),
             None => {
               
-              let value = self.fetch
+              let Some(value) = self.fetch
                 .fetch(key)
-                .await?;
+                .await? else { return Ok(None); };
+
               let resource = Resource { value: Arc::new(value), last_read: AtomicU64::new(self.inner.now()) };
           
               let key_clone = F::Key::clone(key);
@@ -236,7 +238,7 @@ impl<F, Hasher> ResMap<F, Hasher>
                 .await
                 .insert(key_clone, resource);
             
-              Some(resource_value)
+              Ok(Some(resource_value))
             }
           }
         }).await

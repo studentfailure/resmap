@@ -2,6 +2,23 @@ use std::{sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::Duration};
 
 use crate::{Builder, Fetch};
 
+const MISSING: u32 = 0;
+const BROKEN: u32 = 99;
+
+/// The test fetchers' error. Deliberately not `Clone`, to show `Fetch::Error` needs no bounds.
+#[derive(Debug, PartialEq)]
+struct FetchError(u32);
+
+fn outcome(k: u32) -> Result<Option<String>, FetchError>
+{
+  match k
+  {
+    MISSING => Ok(None),
+    BROKEN => Err(FetchError(k)),
+    k => Ok(Some(format!("value-{k}")))
+  }
+}
+
 #[derive(Clone, Default)]
 struct CountingFetch
 {
@@ -20,11 +37,12 @@ impl Fetch for CountingFetch
 {
   type Key = u32;
   type Value = String;
+  type Error = FetchError;
 
-  async fn fetch(&self, k: &u32) -> Option<String>
+  async fn fetch(&self, k: &u32) -> Result<Option<String>, FetchError>
   {
     self.calls.fetch_add(1, Ordering::SeqCst);
-    (*k != 0).then(|| format!("value-{k}"))
+    outcome(*k)
   }
 }
 
@@ -36,7 +54,7 @@ async fn miss_fetches_value()
   let fetch = CountingFetch::default();
   let map = Builder::new(fetch.clone(), LONG).build();
 
-  assert_eq!(map.get(&1).await.as_deref().map(String::as_str), Some("value-1"));
+  assert_eq!(map.get(&1).await.unwrap().as_deref().map(String::as_str), Some("value-1"));
   assert_eq!(fetch.calls(), 1);
 }
 
@@ -46,24 +64,38 @@ async fn hit_does_not_refetch()
   let fetch = CountingFetch::default();
   let map = Builder::new(fetch.clone(), LONG).build();
 
-  let first = map.get(&1).await.unwrap();
-  let second = map.get(&1).await.unwrap();
+  let first = map.get(&1).await.unwrap().unwrap();
+  let second = map.get(&1).await.unwrap().unwrap();
 
   assert_eq!(fetch.calls(), 1);
   assert!(Arc::ptr_eq(&first, &second), "hit should hand out the cached Arc");
 }
 
 #[tokio::test]
-async fn failed_fetch_is_not_cached()
+async fn missing_value_is_not_cached()
 {
   let fetch = CountingFetch::default();
   let map = Builder::new(fetch.clone(), LONG).build();
 
-  assert!(map.get(&0).await.is_none());
+  assert!(map.get(&MISSING).await.unwrap().is_none());
   assert!(map.keys().await.is_empty());
 
-  assert!(map.get(&0).await.is_none());
-  assert_eq!(fetch.calls(), 2, "a None result should be fetched again next time");
+  assert!(map.get(&MISSING).await.unwrap().is_none());
+  assert_eq!(fetch.calls(), 2, "an Ok(None) result should be fetched again next time");
+}
+
+#[tokio::test]
+async fn fetch_error_is_returned_and_not_cached()
+{
+  let fetch = CountingFetch::default();
+  let map = Builder::new(fetch.clone(), LONG).build();
+
+  // The caller gets the fetcher's own error type back, no downcasting.
+  assert_eq!(map.get(&BROKEN).await.unwrap_err(), FetchError(BROKEN));
+  assert!(map.keys().await.is_empty());
+
+  assert!(map.get(&BROKEN).await.is_err());
+  assert_eq!(fetch.calls(), 2, "an error should be fetched again next time");
 }
 
 #[tokio::test]
@@ -74,7 +106,7 @@ async fn keys_and_values_list_cached_entries()
 
   for k in 1..=3
   {
-    map.get(&k).await;
+    map.get(&k).await.unwrap();
   }
 
   let mut keys = map.keys().await;
@@ -94,8 +126,8 @@ async fn clones_share_the_cache()
   let map = Builder::new(fetch.clone(), LONG).build();
   let other = map.clone();
 
-  map.get(&1).await;
-  other.get(&1).await;
+  map.get(&1).await.unwrap();
+  other.get(&1).await.unwrap();
 
   assert_eq!(fetch.calls(), 1);
 }
@@ -108,13 +140,10 @@ async fn custom_hasher_works()
   let fetch = CountingFetch::default();
   let map = Builder::new_with_hasher(fetch.clone(), LONG, Hasher::default()).build();
 
-  assert_eq!(map.get(&7).await.as_deref().map(String::as_str), Some("value-7"));
-  map.get(&7).await;
+  assert_eq!(map.get(&7).await.unwrap().as_deref().map(String::as_str), Some("value-7"));
+  map.get(&7).await.unwrap();
   assert_eq!(fetch.calls(), 1);
 }
-
-// The timing tests run on tokio's paused clock: sleeps jump straight to the next
-// timer, so they finish instantly and land on exact times every run.
 
 #[tokio::test(start_paused = true)]
 async fn idle_entries_are_swept()
@@ -123,14 +152,13 @@ async fn idle_entries_are_swept()
   let fetch = CountingFetch::default();
   let map = Builder::new(fetch.clone(), lifetime).build();
 
-  map.get(&1).await;
+  map.get(&1).await.unwrap();
   assert_eq!(map.keys().await, vec![1]);
 
-  // Idle past the lifetime, plus at least one full sweep interval (1.75x).
   tokio::time::sleep(lifetime * 5).await;
   assert!(map.keys().await.is_empty(), "idle entry should have been swept");
 
-  map.get(&1).await;
+  map.get(&1).await.unwrap();
   assert_eq!(fetch.calls(), 2, "swept entry should be fetched again");
 }
 
@@ -141,13 +169,12 @@ async fn reads_keep_entries_alive()
   let fetch = CountingFetch::default();
   let map = Builder::new(fetch.clone(), lifetime).build();
 
-  map.get(&1).await;
+  map.get(&1).await.unwrap();
 
-  // Read well inside the lifetime, across several sweep intervals.
   for _ in 0..25
   {
     tokio::time::sleep(lifetime / 5).await;
-    map.get(&1).await;
+    map.get(&1).await.unwrap();
   }
 
   assert_eq!(fetch.calls(), 1, "an entry read regularly should never be swept");
@@ -173,26 +200,23 @@ async fn sweeper_stops_after_map_is_dropped()
   assert!(!abort.is_finished());
 
   drop(map);
-
-  // The sweeper checks its refcount once per sweep interval (1.75x lifetime).
+  
   tokio::time::sleep(lifetime * 6).await;
   assert!(abort.is_finished(), "sweeper should exit once the map is gone");
 }
 
-/// Takes `delay` to fetch, then returns `"value-{key}"`, or `None` when `fail` is set.
 #[derive(Clone)]
 struct SlowFetch
 {
   delay: Duration,
-  fail: bool,
   calls: Arc<AtomicUsize>
 }
 
 impl SlowFetch
 {
-  fn new(delay: Duration, fail: bool) -> Self
+  fn new(delay: Duration) -> Self
   {
-    Self { delay, fail, calls: Arc::default() }
+    Self { delay, calls: Arc::default() }
   }
 
   fn calls(&self) -> usize
@@ -205,23 +229,24 @@ impl Fetch for SlowFetch
 {
   type Key = u32;
   type Value = String;
+  type Error = FetchError;
 
-  async fn fetch(&self, k: &u32) -> Option<String>
+  async fn fetch(&self, k: &u32) -> Result<Option<String>, FetchError>
   {
     self.calls.fetch_add(1, Ordering::SeqCst);
     tokio::time::sleep(self.delay).await;
-    (!self.fail).then(|| format!("value-{k}"))
+    outcome(*k)
   }
 }
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_misses_share_one_fetch()
 {
-  let fetch = SlowFetch::new(Duration::from_millis(50), false);
+  let fetch = SlowFetch::new(Duration::from_millis(50));
   let map = Builder::new(fetch.clone(), LONG).build();
 
   let (a, b, c, d) = tokio::join!(map.get(&1), map.get(&1), map.get(&1), map.get(&1));
-  let (a, b, c, d) = (a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap());
+  let [a, b, c, d] = [a, b, c, d].map(|r| r.unwrap().unwrap());
 
   assert_eq!(fetch.calls(), 1, "concurrent misses on one key should fetch once");
   assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &c) && Arc::ptr_eq(&a, &d), "every caller should get the same Arc");
@@ -230,10 +255,9 @@ async fn concurrent_misses_share_one_fetch()
 #[tokio::test(start_paused = true)]
 async fn spawned_tasks_share_one_fetch()
 {
-  let fetch = SlowFetch::new(Duration::from_millis(50), false);
+  let fetch = SlowFetch::new(Duration::from_millis(50));
   let map = Builder::new(fetch.clone(), LONG).build();
-
-  // Also proves `get`'s future is Send, so callers can spawn it.
+  
   let tasks: Vec<_> = (0..8)
     .map(|_| {
       let map = map.clone();
@@ -243,7 +267,7 @@ async fn spawned_tasks_share_one_fetch()
 
   for task in tasks
   {
-    assert_eq!(task.await.unwrap().as_deref().map(String::as_str), Some("value-1"));
+    assert_eq!(task.await.unwrap().unwrap().as_deref().map(String::as_str), Some("value-1"));
   }
   assert_eq!(fetch.calls(), 1);
 }
@@ -252,44 +276,54 @@ async fn spawned_tasks_share_one_fetch()
 async fn concurrent_misses_on_different_keys_fetch_in_parallel()
 {
   let delay = Duration::from_millis(50);
-  let fetch = SlowFetch::new(delay, false);
+  let fetch = SlowFetch::new(delay);
   let map = Builder::new(fetch.clone(), LONG).build();
 
   let started = tokio::time::Instant::now();
   let (a, b) = tokio::join!(map.get(&1), map.get(&2));
 
-  assert_eq!((a.unwrap().as_str(), b.unwrap().as_str()), ("value-1", "value-2"));
+  assert_eq!((a.unwrap().unwrap().as_str(), b.unwrap().unwrap().as_str()), ("value-1", "value-2"));
   assert_eq!(fetch.calls(), 2);
   assert_eq!(started.elapsed(), delay, "one key's fetch shouldn't block another's");
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_concurrent_fetch_retries_for_each_waiter_and_cleans_up()
+async fn missing_value_is_refetched_by_each_waiter()
 {
-  let fetch = SlowFetch::new(Duration::from_millis(50), true);
+  let fetch = SlowFetch::new(Duration::from_millis(50));
   let map = Builder::new(fetch.clone(), LONG).build();
 
-  let (a, b, c) = tokio::join!(map.get(&1), map.get(&1), map.get(&1));
+  let (a, b, c) = tokio::join!(map.get(&MISSING), map.get(&MISSING), map.get(&MISSING));
 
-  assert!(a.is_none() && b.is_none() && c.is_none());
-  assert_eq!(fetch.calls(), 3, "each waiter should get its own attempt after a failure");
-  assert_eq!(map.inner.read().await.len(), 0, "the empty slot should be removed by the last waiter");
+  assert!([a, b, c].into_iter().all(|r| r.unwrap().is_none()));
+  assert_eq!(fetch.calls(), 3, "Ok(None) isn't cached, so each waiter fetches in turn");
+  assert_eq!(map.inner.read().await.len(), 0, "nothing should be cached");
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancelled_fetch_leaves_no_stuck_slot()
+async fn fetch_error_is_returned_to_each_waiter()
 {
-  let lifetime = Duration::from_millis(100);
-  let fetch = SlowFetch::new(Duration::from_millis(50), false);
-  let map = Builder::new(fetch.clone(), lifetime).build();
+  let fetch = SlowFetch::new(Duration::from_millis(50));
+  let map = Builder::new(fetch.clone(), LONG).build();
 
-  // Drop the only caller mid-fetch.
+  let (a, b, c) = tokio::join!(map.get(&BROKEN), map.get(&BROKEN), map.get(&BROKEN));
+
+  assert!([a, b, c].into_iter().all(|r| r.is_err()));
+  assert_eq!(fetch.calls(), 3, "an error isn't cached, so each waiter fetches in turn");
+  assert_eq!(map.inner.read().await.len(), 0, "nothing should be cached");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_fetch_inserts_nothing_and_frees_the_shard()
+{
+  let fetch = SlowFetch::new(Duration::from_millis(50));
+  let map = Builder::new(fetch.clone(), LONG).build();
+
   let timed_out = tokio::time::timeout(Duration::from_millis(10), map.get(&1)).await;
   assert!(timed_out.is_err());
-  assert!(map.keys().await.is_empty(), "an unfinished fetch shouldn't show up as a key");
+  assert_eq!(map.inner.read().await.len(), 0, "a cancelled fetch shouldn't leave anything in the map");
 
-  // A later caller isn't stuck behind the cancelled fetch.
-  assert_eq!(map.get(&1).await.as_deref().map(String::as_str), Some("value-1"));
+  assert_eq!(map.get(&1).await.unwrap().as_deref().map(String::as_str), Some("value-1"));
   assert_eq!(fetch.calls(), 2);
 }
 
@@ -297,11 +331,10 @@ async fn cancelled_fetch_leaves_no_stuck_slot()
 async fn fetch_longer_than_lifetime_is_not_swept_mid_fetch()
 {
   let lifetime = Duration::from_millis(100);
-  let fetch = SlowFetch::new(lifetime * 4, false);
+  let fetch = SlowFetch::new(lifetime * 4);
   let map = Builder::new(fetch.clone(), lifetime).build();
 
-  // Several sweeps run while this fetch is in flight.
-  assert_eq!(map.get(&1).await.as_deref().map(String::as_str), Some("value-1"));
+  assert_eq!(map.get(&1).await.unwrap().as_deref().map(String::as_str), Some("value-1"));
   assert_eq!(map.keys().await, vec![1]);
   assert_eq!(fetch.calls(), 1);
 }
@@ -309,7 +342,7 @@ async fn fetch_longer_than_lifetime_is_not_swept_mid_fetch()
 mod sync
 {
   use super::*;
-  use crate::sync::{Builder, Fetch};
+  use crate::sync::{Builder, Fetch, ResMap};
 
   #[derive(Clone, Default)]
   struct SyncCountingFetch
@@ -317,15 +350,24 @@ mod sync
     calls: Arc<AtomicUsize>
   }
 
+  impl SyncCountingFetch
+  {
+    fn calls(&self) -> usize
+    {
+      self.calls.load(Ordering::SeqCst)
+    }
+  }
+
   impl Fetch for SyncCountingFetch
   {
     type Key = u32;
     type Value = String;
+    type Error = FetchError;
 
-    fn fetch(&self, k: &u32) -> Option<String>
+    fn fetch(&self, k: &u32) -> Result<Option<String>, FetchError>
     {
       self.calls.fetch_add(1, Ordering::SeqCst);
-      (*k != 0).then(|| format!("value-{k}"))
+      outcome(*k)
     }
   }
 
@@ -335,37 +377,50 @@ mod sync
     let fetch = SyncCountingFetch::default();
     let map = Builder::new(fetch.clone(), LONG).build();
 
-    assert_eq!(map.get(&1).as_deref().map(String::as_str), Some("value-1"));
-    map.get(&1);
-    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(map.get(&1).unwrap().as_deref().map(String::as_str), Some("value-1"));
+    map.get(&1).unwrap();
+    assert_eq!(fetch.calls(), 1);
   }
 
   #[test]
-  fn failed_fetch_is_not_cached()
+  fn missing_value_is_not_cached()
   {
     let fetch = SyncCountingFetch::default();
     let map = Builder::new(fetch.clone(), LONG).build();
 
-    assert!(map.get(&0).is_none());
+    assert!(map.get(&MISSING).unwrap().is_none());
     assert!(map.keys().is_empty());
+
+    assert!(map.get(&MISSING).unwrap().is_none());
+    assert_eq!(fetch.calls(), 2);
   }
 
-  /// Blocks the thread for `delay`, then returns `"value-{key}"`, or `None` when `fail` is set.
-  /// Panics on the first call when `panic_once` is set.
+  #[test]
+  fn fetch_error_is_returned_and_not_cached()
+  {
+    let fetch = SyncCountingFetch::default();
+    let map = Builder::new(fetch.clone(), LONG).build();
+
+    assert_eq!(map.get(&BROKEN).unwrap_err(), FetchError(BROKEN));
+    assert!(map.keys().is_empty());
+
+    assert!(map.get(&BROKEN).is_err());
+    assert_eq!(fetch.calls(), 2, "an error should be fetched again next time");
+  }
+
   #[derive(Clone)]
   struct SyncSlowFetch
   {
     delay: Duration,
-    fail: bool,
     panic_once: Arc<std::sync::atomic::AtomicBool>,
     calls: Arc<AtomicUsize>
   }
 
   impl SyncSlowFetch
   {
-    fn new(delay: Duration, fail: bool) -> Self
+    fn new(delay: Duration) -> Self
     {
-      Self { delay, fail, panic_once: Arc::default(), calls: Arc::default() }
+      Self { delay, panic_once: Arc::default(), calls: Arc::default() }
     }
 
     fn calls(&self) -> usize
@@ -378,8 +433,9 @@ mod sync
   {
     type Key = u32;
     type Value = String;
+    type Error = FetchError;
 
-    fn fetch(&self, k: &u32) -> Option<String>
+    fn fetch(&self, k: &u32) -> Result<Option<String>, FetchError>
     {
       self.calls.fetch_add(1, Ordering::SeqCst);
       if self.panic_once.swap(false, Ordering::SeqCst)
@@ -387,12 +443,11 @@ mod sync
         panic!("fetch failed hard");
       }
       std::thread::sleep(self.delay);
-      (!self.fail).then(|| format!("value-{k}"))
+      outcome(*k)
     }
   }
 
-  /// Runs `get(key)` on `threads` threads that all start at the same moment.
-  fn get_on_threads(map: &crate::sync::ResMap<SyncSlowFetch>, key: u32, threads: usize) -> Vec<Option<Arc<String>>>
+  fn get_on_threads(map: &ResMap<SyncSlowFetch>, key: u32, threads: usize) -> Vec<Result<Option<Arc<String>>, FetchError>>
   {
     let barrier = Arc::new(std::sync::Barrier::new(threads));
     let handles: Vec<_> = (0..threads)
@@ -411,32 +466,45 @@ mod sync
   #[test]
   fn threads_share_one_fetch()
   {
-    let fetch = SyncSlowFetch::new(Duration::from_millis(50), false);
+    let fetch = SyncSlowFetch::new(Duration::from_millis(50));
     let map = Builder::new(fetch.clone(), LONG).build();
 
-    let results: Vec<_> = get_on_threads(&map, 1, 8).into_iter().map(Option::unwrap).collect();
+    let results: Vec<_> = get_on_threads(&map, 1, 8).into_iter().map(|r| r.unwrap().unwrap()).collect();
 
     assert_eq!(fetch.calls(), 1, "concurrent misses on one key should fetch once");
     assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])), "every thread should get the same Arc");
   }
 
   #[test]
-  fn failed_fetch_is_retried_by_each_waiting_thread()
+  fn missing_value_is_refetched_by_each_waiting_thread()
   {
-    let fetch = SyncSlowFetch::new(Duration::from_millis(20), true);
+    let fetch = SyncSlowFetch::new(Duration::from_millis(20));
     let map = Builder::new(fetch.clone(), LONG).build();
 
-    let results = get_on_threads(&map, 1, 3);
+    let results = get_on_threads(&map, MISSING, 3);
 
-    assert!(results.iter().all(Option::is_none));
-    assert_eq!(fetch.calls(), 3, "a failure isn't cached, so each waiter fetches in turn");
+    assert!(results.into_iter().all(|r| r.unwrap().is_none()));
+    assert_eq!(fetch.calls(), 3, "Ok(None) isn't cached, so each waiter fetches in turn");
+    assert!(map.keys().is_empty());
+  }
+
+  #[test]
+  fn fetch_error_is_returned_to_each_waiting_thread()
+  {
+    let fetch = SyncSlowFetch::new(Duration::from_millis(20));
+    let map = Builder::new(fetch.clone(), LONG).build();
+
+    let results = get_on_threads(&map, BROKEN, 3);
+
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(fetch.calls(), 3, "an error isn't cached, so each waiter fetches in turn");
     assert!(map.keys().is_empty());
   }
 
   #[test]
   fn panicking_fetch_does_not_poison_the_shard()
   {
-    let fetch = SyncSlowFetch::new(Duration::ZERO, false);
+    let fetch = SyncSlowFetch::new(Duration::ZERO);
     fetch.panic_once.store(true, Ordering::SeqCst);
     let map = Builder::new(fetch.clone(), LONG).build();
 
@@ -444,8 +512,7 @@ mod sync
     let panicked = std::thread::spawn(move || worker.get(&1)).join();
     assert!(panicked.is_err(), "the first fetch should have panicked");
 
-    // Same key, same shard: it must still be usable.
-    assert_eq!(map.get(&1).as_deref().map(String::as_str), Some("value-1"));
+    assert_eq!(map.get(&1).unwrap().as_deref().map(String::as_str), Some("value-1"));
     assert_eq!(fetch.calls(), 2);
   }
 
@@ -456,7 +523,7 @@ mod sync
     let fetch = SyncCountingFetch::default();
     let map = Builder::new(fetch.clone(), lifetime).build();
 
-    map.get(&1);
+    map.get(&1).unwrap();
     std::thread::sleep(lifetime * 5);
 
     assert!(map.keys().is_empty(), "idle entry should have been swept");
