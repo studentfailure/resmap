@@ -1,0 +1,13 @@
+[package]
+name = "resmap"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+sync = []
+
+[dependencies]
+tokio = { version = "1", features = ["sync", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
