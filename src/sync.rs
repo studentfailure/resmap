@@ -163,6 +163,7 @@ pub struct ResMap<F, Hasher = RandomState>
   fetch: F,
   inner: InnerMap<F::Key, F::Value, Hasher>,
   sharded_fetch_locks: Sharded<FETCH_SHARDS>,
+  lifetime: Duration,
   renew_on_access: bool
 }
 
@@ -177,6 +178,7 @@ impl<F> Clone for ResMap<F, RandomState>
       fetch: self.fetch.clone(),
       inner: self.inner.clone(),
       sharded_fetch_locks: self.sharded_fetch_locks.clone(),
+      lifetime: self.lifetime,
       renew_on_access: self.renew_on_access
     }
   }
@@ -222,6 +224,17 @@ impl<F, Hasher> ResMap<F, Hasher>
     }
   }
 
+  pub fn remove(&self, key: &F::Key) -> Option<Arc<F::Value>>
+    where
+      F::Key: 'static,
+      F::Value: 'static
+  {
+    self.inner
+      .write()
+      .remove(key)
+      .map(|resource| resource.get(self.inner.now(), self.renew_on_access))
+  }
+
   pub fn values(&self) -> Vec<Arc<F::Value>>
     where
       F::Key: 'static,
@@ -252,6 +265,7 @@ impl<F, Hasher> ResMap<F, Hasher>
     self.inner
       .read()
       .get(key)
+      .filter(|resource| resource.is_valid(self.inner.now(), self.lifetime))
       .map(|resource| resource.get(self.inner.now(), self.renew_on_access))
   }
 }
@@ -357,6 +371,7 @@ impl<F, Hasher> Builder<F, Hasher>
       fetch: self.fetch,
       inner: InnerMap::clone(&inner),
       sharded_fetch_locks: Sharded::new(),
+      lifetime: self.lifetime,
       renew_on_access: self.renew_on_access
     };
     
