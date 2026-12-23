@@ -59,9 +59,12 @@ pub(crate) struct Resource<T>
 
 impl<T> Resource<T>
 {
-  fn get(&self, now: u64) -> Arc<T>
+  fn get(&self, now: u64, renew: bool) -> Arc<T>
   {
-    self.last_read.store(now, std::sync::atomic::Ordering::Relaxed);
+    if renew
+    {
+      self.last_read.store(now, std::sync::atomic::Ordering::Relaxed); 
+    }
     Arc::clone(&self.value)
   }
 }
@@ -184,7 +187,8 @@ pub struct ResMap<F, Hasher = RandomState>
 {
   fetch: F,
   inner: InnerMap<F::Key, F::Value, Hasher>,
-  sharded_fetch_locks: Sharded<FETCH_SHARDS>
+  sharded_fetch_locks: Sharded<FETCH_SHARDS>,
+  renew_on_access: bool
 }
 
 impl<F> Clone for ResMap<F, RandomState>
@@ -197,7 +201,8 @@ impl<F> Clone for ResMap<F, RandomState>
     {
       fetch: self.fetch.clone(),
       inner: self.inner.clone(),
-      sharded_fetch_locks: self.sharded_fetch_locks.clone()
+      sharded_fetch_locks: self.sharded_fetch_locks.clone(),
+      renew_on_access: self.renew_on_access
     }
   }
 }
@@ -255,7 +260,7 @@ impl<F, Hasher> ResMap<F, Hasher>
       .read()
       .await;
     map_read.values()
-      .map(|resource| resource.get(self.inner.now()))
+      .map(|resource| resource.get(self.inner.now(), self.renew_on_access))
       .collect()
   }
 
@@ -281,7 +286,7 @@ impl<F, Hasher> ResMap<F, Hasher>
       .read()
       .await
       .get(key)
-      .map(|resource| resource.get(self.inner.now()))
+      .map(|resource| resource.get(self.inner.now(), self.renew_on_access))
   }
 }
 
@@ -296,6 +301,7 @@ pub struct Builder<F, Hasher = RandomState>
   lifetime: Duration,
   capacity: usize,
   hasher: Hasher,
+  renew_on_access: bool,
   sweep_spawn: SweeperSpawn
 }
 
@@ -313,7 +319,8 @@ impl<F> Builder<F>
       lifetime,
       capacity: 1,
       hasher: RandomState::new(),
-      sweep_spawn: SweeperSpawn::Default
+      sweep_spawn: SweeperSpawn::Default,
+      renew_on_access: true
     }
   }
 }
@@ -334,7 +341,8 @@ impl<F, Hasher> Builder<F, Hasher>
       lifetime,
       capacity: 1,
       hasher,
-      sweep_spawn: SweeperSpawn::Default
+      sweep_spawn: SweeperSpawn::Default,
+      renew_on_access: true
     }
   }
 
@@ -353,6 +361,12 @@ impl<F, Hasher> Builder<F, Hasher>
   pub fn hasher(mut self, hasher: Hasher) -> Self
   {
     self.hasher = hasher;
+    self
+  }
+
+  pub fn renew_on_access(mut self, renew: bool) -> Self
+  {
+    self.renew_on_access = renew;
     self
   }
 
@@ -377,7 +391,8 @@ impl<F, Hasher> Builder<F, Hasher>
     {
       fetch: self.fetch,
       inner: InnerMap::clone(&inner),
-      sharded_fetch_locks: Sharded::new()
+      sharded_fetch_locks: Sharded::new(),
+      renew_on_access: self.renew_on_access
     };
     
     self.sweep_spawn.run(inner, lifetime);

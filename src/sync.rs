@@ -162,7 +162,8 @@ pub struct ResMap<F, Hasher = RandomState>
 {
   fetch: F,
   inner: InnerMap<F::Key, F::Value, Hasher>,
-  sharded_fetch_locks: Sharded<FETCH_SHARDS>
+  sharded_fetch_locks: Sharded<FETCH_SHARDS>,
+  renew_on_access: bool
 }
 
 impl<F> Clone for ResMap<F, RandomState>
@@ -175,7 +176,8 @@ impl<F> Clone for ResMap<F, RandomState>
     {
       fetch: self.fetch.clone(),
       inner: self.inner.clone(),
-      sharded_fetch_locks: self.sharded_fetch_locks.clone()
+      sharded_fetch_locks: self.sharded_fetch_locks.clone(),
+      renew_on_access: self.renew_on_access
     }
   }
 }
@@ -227,7 +229,7 @@ impl<F, Hasher> ResMap<F, Hasher>
   {
     let map_read = self.inner.read();
     map_read.values()
-      .map(|resource| resource.get(self.inner.now()))
+      .map(|resource| resource.get(self.inner.now(), self.renew_on_access))
       .collect()
   }
 
@@ -250,7 +252,7 @@ impl<F, Hasher> ResMap<F, Hasher>
     self.inner
       .read()
       .get(key)
-      .map(|resource| resource.get(self.inner.now()))
+      .map(|resource| resource.get(self.inner.now(), self.renew_on_access))
   }
 }
 
@@ -265,7 +267,8 @@ pub struct Builder<F, Hasher = RandomState>
   lifetime: Duration,
   capacity: usize,
   hasher: Hasher,
-  sweep_spawn: SweeperSpawn
+  sweep_spawn: SweeperSpawn,
+  renew_on_access: bool
 }
 
 impl<F> Builder<F>
@@ -282,7 +285,8 @@ impl<F> Builder<F>
       lifetime,
       capacity: 1,
       hasher: RandomState::new(),
-      sweep_spawn: SweeperSpawn::Default
+      sweep_spawn: SweeperSpawn::Default,
+      renew_on_access: true
     }
   }
 }
@@ -303,7 +307,8 @@ impl<F, Hasher> Builder<F, Hasher>
       lifetime,
       capacity: 1,
       hasher,
-      sweep_spawn: SweeperSpawn::Default
+      sweep_spawn: SweeperSpawn::Default,
+      renew_on_access: true
     }
   }
 
@@ -322,6 +327,12 @@ impl<F, Hasher> Builder<F, Hasher>
   pub fn hasher(mut self, hasher: Hasher) -> Self
   {
     self.hasher = hasher;
+    self
+  }
+
+  pub fn renew_on_access(mut self, renew: bool) -> Self
+  {
+    self.renew_on_access = renew;
     self
   }
 
@@ -345,7 +356,8 @@ impl<F, Hasher> Builder<F, Hasher>
     {
       fetch: self.fetch,
       inner: InnerMap::clone(&inner),
-      sharded_fetch_locks: Sharded::new()
+      sharded_fetch_locks: Sharded::new(),
+      renew_on_access: self.renew_on_access
     };
     
     self.sweep_spawn.run(inner, lifetime);
